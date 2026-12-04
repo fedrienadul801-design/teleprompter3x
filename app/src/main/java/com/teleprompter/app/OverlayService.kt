@@ -7,8 +7,10 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.*
+import android.text.InputType
 import android.util.TypedValue
 import android.view.*
+import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import java.io.File
 
@@ -18,13 +20,17 @@ class OverlayService : Service() {
     private lateinit var params: WindowManager.LayoutParams
     private lateinit var scroll: ScrollView
     private lateinit var tv: TextView
+    private lateinit var editor: EditText
     private lateinit var playBtn: Button
+    private lateinit var editBtn: Button
     private val handler = Handler(Looper.getMainLooper())
     private var playing = false
     private var touching = false
+    private var editing = false
+    private var savedY = 0
     private var posY = 0f
     private var lastNs = 0L
-    private var speedDp = 40f      // dp per second
+    private var speedDp = 40f
     private var textSp = 28f
     private var density = 1f
 
@@ -49,13 +55,11 @@ class OverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundCompat()
         if (root == null) buildOverlay()
-        else { tv.text = readScript(); scroll.scrollTo(0, 0); posY = 0f; setPlaying(false) }
+        else { tv.text = scriptFile().let { if (it.exists()) it.readText() else "" }; scroll.scrollTo(0, 0); posY = 0f; setPlaying(false) }
         return START_NOT_STICKY
     }
 
-    private fun readScript(): String {
-        val f = File(filesDir, "script.txt"); return if (f.exists()) f.readText() else ""
-    }
+    private fun scriptFile() = File(filesDir, "script.txt")
 
     private fun startForegroundCompat() {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -69,7 +73,7 @@ class OverlayService : Service() {
             .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE))
             .build()
-        if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, 0x40000000) // SPECIAL_USE
+        if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, 0x40000000)
         else startForeground(1, n)
     }
 
@@ -83,7 +87,7 @@ class OverlayService : Service() {
         val bg = GradientDrawable().apply { setColor(0xE6000000.toInt()); cornerRadius = dp(14).toFloat() }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = bg; clipToOutline = true }
 
-        // ---- top bar: drag + close
+        // ---- top bar
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(0xFF2A2A2A.toInt()); gravity = Gravity.CENTER_VERTICAL }
         top.addView(TextView(this).apply {
             text = "⠿  Drag to move"; setTextColor(Color.LTGRAY); textSize = 13f; setPadding(dp(12), 0, 0, 0)
@@ -94,15 +98,15 @@ class OverlayService : Service() {
         }, LinearLayout.LayoutParams(dp(48), dp(40)))
         box.addView(top, LinearLayout.LayoutParams(-1, -2))
 
-        // ---- script area
+        // ---- teleprompter text
         tv = TextView(this).apply {
-            text = readScript(); setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
+            text = scriptFile().let { if (it.exists()) it.readText() else "" }
+            setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
             setPadding(dp(14), dp(10), dp(14), dp(10)); setLineSpacing(0f, 1.15f)
         }
         scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             addView(tv, FrameLayout.LayoutParams(-1, -2))
-            // let user scroll manually; keep auto-scroll position in sync
             setOnTouchListener { _, e ->
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> touching = true
@@ -114,24 +118,40 @@ class OverlayService : Service() {
             }
             addOnLayoutChangeListener { _, _, t, _, b, _, _, _, _ ->
                 val h = b - t
-                if (tv.paddingBottom != h) tv.setPadding(dp(14), dp(10), dp(14), h) // lets last line reach the top
+                if (tv.paddingBottom != h) tv.setPadding(dp(14), dp(10), dp(14), h)
             }
         }
         box.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // ---- controls row 1: play/pause, font -, font +
+        // ---- editor (hidden until Edit is pressed)
+        editor = EditText(this).apply {
+            visibility = View.GONE
+            setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+            hint = "Type or paste your script..."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            isSingleLine = false
+            setBackgroundColor(0xFF111111.toInt())
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        box.addView(editor, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        // ---- controls row 1
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(4), dp(8), 0) }
         playBtn = Button(this).apply { text = "▶ Start"; setOnClickListener { setPlaying(!playing) } }
         row1.addView(playBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
-        row1.addView(Button(this).apply { text = "A−"; setOnClickListener { setFont(textSp - 2f) } }, LinearLayout.LayoutParams(dp(56), dp(44)))
-        row1.addView(Button(this).apply { text = "A+"; setOnClickListener { setFont(textSp + 2f) } }, LinearLayout.LayoutParams(dp(56), dp(44)))
+        editBtn = Button(this).apply { text = "✎ Edit"; setOnClickListener { toggleEdit() } }
+        row1.addView(editBtn, LinearLayout.LayoutParams(dp(84), dp(44)))
+        row1.addView(Button(this).apply { text = "A−"; setOnClickListener { setFont(textSp - 2f) } }, LinearLayout.LayoutParams(dp(52), dp(44)))
+        row1.addView(Button(this).apply { text = "A+"; setOnClickListener { setFont(textSp + 2f) } }, LinearLayout.LayoutParams(dp(52), dp(44)))
         box.addView(row1, LinearLayout.LayoutParams(-1, -2))
 
-        // ---- controls row 2: speed slider + resize handle
+        // ---- controls row 2
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), 0, 0, 0) }
         row2.addView(TextView(this).apply { text = "Speed"; setTextColor(Color.LTGRAY); textSize = 12f })
         val seek = SeekBar(this).apply {
-            max = 200; progress = speedDp.toInt()   // 0..200 dp/sec
+            max = 200; progress = speedDp.toInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { speedDp = p.toFloat() }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
@@ -149,9 +169,9 @@ class OverlayService : Service() {
         params = WindowManager.LayoutParams((sw * 0.88).toInt(), dp(380), type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply {
             gravity = Gravity.TOP or Gravity.START; x = (sw * 0.06).toInt(); y = dp(120)
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
         }
 
-        // drag to move
         var sx = 0f; var sy = 0f; var ox = 0; var oy = 0
         top.setOnTouchListener { _, e ->
             when (e.actionMasked) {
@@ -163,7 +183,6 @@ class OverlayService : Service() {
             }
             true
         }
-        // drag corner to resize
         var sw0 = 0; var sh0 = 0
         grip.setOnTouchListener { _, e ->
             when (e.actionMasked) {
@@ -180,16 +199,53 @@ class OverlayService : Service() {
         wm.addView(box, params)
     }
 
+    private fun toggleEdit() {
+        val box = root ?: return
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        if (!editing) {
+            // ---- enter edit mode
+            setPlaying(false)
+            editing = true
+            editor.setText(tv.text)
+            editor.setSelection(editor.text.length)
+            scroll.visibility = View.GONE
+            editor.visibility = View.VISIBLE
+            playBtn.isEnabled = false
+            editBtn.text = "✔ Done"
+            savedY = params.y
+            params.y = dp(24)                       // move to top so keyboard doesn't cover it
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            wm.updateViewLayout(box, params)
+            editor.requestFocus()
+            editor.postDelayed({ imm.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT) }, 150)
+        } else {
+            // ---- save and leave edit mode
+            editing = false
+            val newText = editor.text.toString()
+            tv.text = newText
+            try { scriptFile().writeText(newText) } catch (_: Exception) {}
+            imm.hideSoftInputFromWindow(editor.windowToken, 0)
+            editor.visibility = View.GONE
+            scroll.visibility = View.VISIBLE
+            scroll.scrollTo(0, 0); posY = 0f
+            playBtn.isEnabled = true
+            editBtn.text = "✎ Edit"
+            params.y = savedY
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            wm.updateViewLayout(box, params)
+        }
+    }
+
     private fun setFont(sp: Float) {
         textSp = sp.coerceIn(12f, 90f)
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
+        editor.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
     }
 
     private fun setPlaying(p: Boolean) {
         playing = p
         playBtn.text = if (p) "⏸ Pause" else "▶ Start"
         if (p) {
-            // restart from top if we already finished
             if (posY >= (tv.height - scroll.height).coerceAtLeast(0) && posY > 0) { posY = 0f; scroll.scrollTo(0, 0) }
             posY = scroll.scrollY.toFloat(); lastNs = System.nanoTime()
             handler.removeCallbacks(ticker); handler.post(ticker)
